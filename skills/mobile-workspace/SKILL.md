@@ -17,3 +17,15 @@ description: Set up, diagnose or restore a Termux OpenCode workspace with option
    Distinguish transport, HTTP, pairing, inference and on-device execution.
    Report gaps, backup paths and rollback. Record sanitized configuration
    changes in the private recovery record with permission.
+
+
+## Replace or audit a host
+
+1. Read [architecture](../../docs/ARCHITECTURE.md) and [host recovery](../../docs/HOST-RECOVERY.md).
+2. Compare CLI, desktop and active server separately. Identify the model
+   worker, data roots, project owner and the last working route. Do not read
+   session contents or secret values. Stop if trust or ownership is uncertain.
+3. Stage the phone-only fallback before changing dependencies. For migration
+   verify a spare route, app login and a disposable project on each device.
+4. Record current evidence, test scope, conflicts and rollback privately.
+   Preserve existing shortcuts and host trust until acceptance.
