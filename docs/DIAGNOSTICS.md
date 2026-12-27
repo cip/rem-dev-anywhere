@@ -201,8 +201,10 @@ until a temporary test-only PATH provides python. Never add a global alias.
 A remote stage without keys and manager state should fail required checks.
 
 The Mac validation run covered 33 passing tests, both isolated stage modes
-and real host output in both formats with and without a plan. The new
-standalone script still needs a fresh on-device regression pass. To roll back
+and real host output in both formats with and without a plan. The same
+standalone candidate passed 33 tests and a checkout-only Android regression
+in both formats, offline and online, with default and explicit profile settings.
+No live installation, app login or model generation was tested. To roll back
 a checkout trial return to the previous reviewed revision and omit new profile
 fields. Older validators reject those additions. Keep the profile outside
 the public checkout and owner-readable only.
