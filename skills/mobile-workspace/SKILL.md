@@ -35,3 +35,8 @@ Never treat an HTTP status, PID or catalog as proof of end-to-end access.
    verify a spare route, app login and a disposable project on each device.
 4. Record current evidence, test scope, conflicts and rollback privately.
    Preserve existing shortcuts and host trust until acceptance.
+
+For a host plan, map only direct listener jobs, label on-demand services
+explicitly and compare versions by role. Report missing visibility separately
+from a stopped process. Never execute discovered binaries for diagnosis.
+Check the staged standalone doctor before proposing an Android update.

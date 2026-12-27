@@ -242,3 +242,162 @@ class Fixture(unittest.TestCase):
                     response.read.assert_not_called()
             conn.connect.side_effect = TimeoutError(CANARY)
             self.assertEqual(doctor["probe"](4096), (None, None, "timeout"))
+
+    def host_plan(self, **fields):
+        data = dict(schema=1, role="host",
+                    server=dict(mode="existing", bind="127.0.0.1", port=4096, auth="required"))
+        data.update(fields)
+        self.write(self.profile, json.dumps(data), 0o600)
+        return ("--host", "--profile", str(self.profile))
+
+    def test_native_roles_and_hidden_server_version(self):
+        def binary(path, ver):
+            path.write_bytes(b"\xcf\xfa\xed\xfe --user-agent=opencode/latest/"+ver+b"/cli ")
+            path.chmod(0o700)
+        cli = self.bin/"opencode"
+        server = self.home/"custom"/"opencode"
+        server.parent.mkdir()
+        binary(cli, b"1.0.1")
+        binary(server, b"3.0.2")
+        def command(*args):
+            if "lsof" in args[0]:
+                return "p24\ncopencode\nn127.0.0.1:4096"
+            if "ps" in args[0]:
+                return f"  {os.getuid()} {server}\n"
+            return ""
+        meta = doctor["plistlib"].dumps({"CFBundleShortVersionString": "2.0.0"})
+        with patch.object(os, "uname", return_value=argparse.Namespace(sysname="Darwin", machine="arm64")), \
+                patch.dict(doctor, small=lambda *a: meta):
+            rows = self.execute("--host", command=command)
+            self.assertEqual([rows[x+".version"]["version"] for x in ("cli","desktop","server")],
+                             ["1.0.1","2.0.0","3.0.2"])
+            self.assertEqual(rows["server.login"]["state"], "UNVERIFIED")
+            self.assertEqual(rows["server.version"]["reason"], "listener_binary_marker")
+            self.assertEqual(rows["server.owner"]["same_user"], True)
+            self.assertEqual(rows["versions"]["state"], "WARNING")
+            server.write_bytes(b"fixture --user-agent=opencode/latest/3.2.1/cli ")
+            self.assertEqual(self.execute("--host", command=command)["server.version"]["state"], "UNVERIFIED")
+
+    def test_mixed_domains_and_dependency_evidence(self):
+        args = self.host_plan(jobs=["example.a", {"label":"example.b", "domain":"system"},
+                                   {"label":"example.c", "domain":"gui", "required":False}],
+                              dependencies=[[0,1]])
+        def command(*a):
+            if a[-1] == "list":
+                return "12 0 example.a\n"
+            if a[-1] == "system":
+                return "\tservices = {\n\t\t 0 - example.b\n\t}\n"
+            if a[-1].startswith("gui/"):
+                return "\tservices = {\n\t\t 13 - example.other\n\t}\n"
+            return ""
+        with patch.object(os, "uname", return_value=argparse.Namespace(sysname="Darwin",machine="x86_64")):
+            rows = self.execute(*args, command=command)
+            self.assertEqual(rows["host.job.1"]["reason"], "registered_idle")
+            self.assertEqual(rows["host.job.2"]["reason"], "not_listed")
+            self.assertEqual(rows["host.dependency.0"]["state"], "WARNING")
+            self.assertEqual(rows["host.hardware"]["arch"], "x86_64")
+            self.assertEqual(rows["host.accelerator"]["state"], "UNVERIFIED")
+            rows = self.execute(*args)
+            self.assertEqual(rows["host.dependency.0"]["state"], "UNVERIFIED")
+            self.assertEqual(rows["host.job.1"]["state"], "UNVERIFIED")
+
+    def test_optional_catalog_and_job_policy(self):
+        plan = dict(enabled=True, port=28081, model="demo", required=False)
+        self.http[28081] = (None,None,"timeout")
+        args = self.host_plan(inference=plan)
+        self.assertEqual(self.execute(*args)["model.catalog"]["state"], "WARNING")
+        self.http[28081] = (200, {"data":[dict(id="demo",context_length=4096,token=CANARY)]},"http")
+        self.assertEqual(self.execute(*args)["model.catalog"]["context_length"], 4096)
+        for jobs in [[{"label":"x","domain":"other"}], ["x","x"], [dict(label="x",required=1)]]:
+            self.execute(*self.host_plan(jobs=jobs),exit=2)
+
+    def test_darwin_hardware_offline(self):
+        def system(*a):
+            return {"hw.model":"Mac99,1\n", "assertions":"PreventUserIdleSystemSleep 0\n",
+                    "batt":"Now drawing from 'Battery Power'\n", "1":' "gpu-core-count" = 8\n'}.get(a[-1],"")
+        with patch.object(os, "uname", return_value=argparse.Namespace(sysname="Darwin",machine="arm64")), \
+                patch.object(socket, "getaddrinfo", side_effect=AssertionError):
+            rows = self.execute("--host","--offline", command=system)
+            self.assertEqual(rows["host.power.source"]["reason"], "battery")
+            self.assertEqual(rows["host.power"]["reason"], "idle_assertion_absent")
+            self.assertEqual(rows["host.accelerator"]["cores"], 8)
+            self.assertEqual(rows["host.machine"]["model"], "Mac99,1")
+            self.assertFalse(self.calls)
+
+    def test_owner_multiple_and_hidden(self):
+        def inspect(raw, exit=0):
+            return self.execute("--host",command=lambda *a: raw if "lsof" in a[0] else "",exit=exit)
+        rows = inspect("p8\ncopencode\nn[::1]:4096\nn127.0.0.1:4096")
+        self.assertEqual(rows["server.listener"]["listeners"], 2)
+        self.assertEqual(rows["server.listener"]["owners"], 1)
+        rows = inspect("p8\ncopencode\nn[::1]:4096\np9\ncopencode\nn127.0.0.1:4096")
+        self.assertEqual(rows["server.owner"]["reason"],"multiple_processes")
+        self.assertEqual(rows["server.version"]["state"],"UNVERIFIED")
+        self.assertEqual(inspect("")["server.listener"]["state"], "UNVERIFIED")
+        self.assertEqual(inspect("p2\ncother\nn[::]:4096",1)["server.listener"]["state"],"ERROR")
+
+    def test_job_listener_conflict(self):
+        args = self.host_plan(jobs=["example.a"],server=dict(mode="existing", bind="127.0.0.1",
+                                                             port=4096,auth="required",job=0))
+        def command(*a):
+            return {"launchctl":"9 0 example.a", "lsof":"p88\ncopencode\nn127.0.0.1:4096"}.get(Path(a[0]).name,"")
+        with patch.object(os,"uname",return_value=argparse.Namespace(sysname="Darwin",machine="arm64")):
+            rows = self.execute(*args,command=command,exit=1)
+            self.assertEqual(rows["server.job"]["reason"],"listener_job_mismatch")
+            self.assertEqual(rows["server.http"]["state"],"OK")
+
+    def test_http_statuses_and_private_errors(self):
+        for status in (403,404,500,503,302):
+            self.http[4096] = (status,None,"redirect" if status==302 else "http")
+            rows = self.execute("--host",exit=1)
+            self.assertEqual(rows["server.http"]["status"],status)
+            self.assertEqual(rows["server.version"]["state"],"UNVERIFIED")
+        self.http[4096] = (200,{"message":CANARY},"http")
+        self.assertEqual(self.execute("--host")["server.identity"]["state"],"UNVERIFIED")
+        with patch("subprocess.run",side_effect=PermissionError(CANARY)):
+            self.assertEqual(doctor["run"]("/usr/sbin/lsof"),"")
+
+
+    def test_on_demand_and_expected_roles(self):
+        default = {"cli":"1.0.0","desktop":"2.0.0","server":"3.0.0"}
+        job = dict(label="example.socket", domain="system", on_demand=True)
+        def command(*a):
+            return "\tservices = {\n\t 0 - example.socket\n\t}\n" if a[-1]=="system" else ""
+        self.http[4096] = (200, {"version":"3.0.0"}, "http")
+        args = self.host_plan(jobs=[job], versions=default,
+                              server=dict(mode="existing",bind="127.0.0.1",port=4096,auth="unknown"))
+        with patch.object(os,"uname",return_value=argparse.Namespace(sysname="Darwin",machine="arm64")), \
+                patch.dict(doctor, native_marker=lambda *a:"1.0.0", small=lambda path,*a: self.profile.read_bytes() if path==self.profile else b""):
+            rows = self.execute(*args,command=command)
+            self.assertEqual(rows["host.job.0"]["reason"],"registered_on_demand")
+            self.assertEqual(rows["host.job.0"]["state"],"OK")
+            self.assertEqual(rows["versions"]["state"],"UNVERIFIED")
+            meta = doctor["plistlib"].dumps({"CFBundleShortVersionString":"2.0.0"})
+            with patch.dict(doctor, small=lambda path,*a: self.profile.read_bytes() if path==self.profile else meta):
+                self.assertEqual(self.execute(*args,command=command)["versions"]["reason"],"matches_plan")
+                self.http[4096] = (200, {"version":"3.0.1"}, "http")
+                self.assertEqual(self.execute(*args,command=command)["versions"]["reason"],"differs_from_plan")
+
+    def test_plan_never_substitutes_for_observations(self):
+        args = self.host_plan(versions={"cli":"1.2.0","desktop":"1.2.0","server":"1.2.0"})
+        with patch.dict(doctor, native_marker=lambda *a:None, small=doctor["small"]):
+            rows = self.execute(*args)
+            self.assertEqual(rows["server.version"]["state"], "UNVERIFIED")
+            self.assertNotIn("version", rows["server.version"])
+        for bad in ({"other":CANARY}, {"cli":"1.2"}, [], None):
+            self.execute(*self.host_plan(versions=bad),exit=2)
+
+    def test_no_version_from_foreign_or_mismatched_pid(self):
+        args = self.host_plan(jobs=["example.a"],server=dict(mode="existing", bind="127.0.0.1",
+                                                             port=4096,auth="required",job=0))
+        def command(*a):
+            return {"launchctl":"9 0 example.a", "lsof":"p88\ncopencode\nn127.0.0.1:4096",
+                    "ps":f"{os.getuid()} /fixture/opencode"}.get(Path(a[0]).name,"")
+        with patch.object(os,"uname",return_value=argparse.Namespace(sysname="Darwin",machine="arm64")), \
+                patch.dict(doctor,native_marker=lambda path: "4.1.1" if str(path)=="/fixture/opencode" else None):
+            rows = self.execute(*args,command=command,exit=1)
+            self.assertEqual(rows["server.version"]["state"],"UNVERIFIED")
+            rows = self.execute("--host",command=lambda *a: f"{os.getuid()+1} /fixture/opencode"
+                                if a[0]=="/bin/ps" else command(*a))
+            self.assertEqual(rows["server.owner"]["reason"],"different_user")
+            self.assertEqual(rows["server.version"]["state"],"UNVERIFIED")

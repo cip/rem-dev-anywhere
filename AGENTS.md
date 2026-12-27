@@ -20,3 +20,8 @@ When a change affects recovery, update the procedure, version assumptions,
 diagnostic boundaries and rollback in the same branch. Record only synthetic
 evidence here. Point owners to a separate private change record. Never
 infer permission to install or publish from a request for documentation.
+
+Test host changes in text and schema-1 JSON, offline first. Keep the installed
+doctor standalone. Verify expected versions never substitute for evidence,
+separate registration from listener ownership and avoid new service calls.
+Use synthetic fixtures and stage both Android paths before proposing a rollout.

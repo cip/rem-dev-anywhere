@@ -104,28 +104,86 @@ def probe(port, catalog=False):
         conn.close()
 
 
+def native_marker(path):
+    """Read only a bounded Mach-O tail. A marker is metadata, not trusted identity."""
+    if not path or path.name not in ("opencode", "opencode-cli"):
+        return None
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode) or not os.access(path, os.X_OK):
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or f.read(4) != b"\xcf\xfa\xed\xfe":
+                return None
+            f.seek(max(0, info.st_size - LIMIT))
+            versions = set(re.findall(rb"--user-agent=opencode/latest/(" + VERSION.encode()
+                                      + rb")/cli(?=\s|\x00)", f.read(LIMIT)))
+            if len(versions) == 1:
+                return versions.pop().decode("ascii")
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def job_table(domain):
+    """Keep only the selected launchd domain's service table, never job details."""
+    if domain == "current":
+        raw = run("/bin/launchctl", "list")
+    else:
+        target = "system" if domain == "system" else f"gui/{os.getuid()}"
+        output = run("/bin/launchctl", "print", target)
+        section = re.search(r"^\tservices = \{\s*\n(.*?)^\t\}", output, re.M | re.S)
+        raw = section[1] if section else ""
+    return {row[2]: row[0] for line in raw.splitlines()
+            if len(row := line.split()) == 3 and re.fullmatch(r"[0-9]+|-", row[0])}
+
+
+def job_spec(value):
+    spec = {"label": value} if isinstance(value, str) else value
+    if (not isinstance(spec, dict) or set(spec) - {"domain", "label", "required", "on_demand"}
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,120}", spec["label"])
+            or spec.get("domain", "current") not in ("current", "system", "gui")
+            or type(spec.get("required", False)) is not bool
+            or type(spec.get("on_demand", False)) is not bool):
+        raise ValueError
+    return (spec.get("domain", "current"), spec["label"], spec.get("required", False),
+            spec.get("on_demand", False))
+
+
 def profile(path, host):
     p = document(path)
     if host:
-        if (set(p) - {"schema", "role", "server", "inference", "jobs", "dependencies", "transport", "projects"}
+        if (set(p) - {"schema", "role", "server", "inference", "jobs", "dependencies", "transport", "projects", "versions"}
                 or type(p.get("schema")) is not int or p["schema"] != 1 or p.get("role") != "host"):
             raise ValueError
+        if "versions" in p:
+            versions = p["versions"]
+            if (not isinstance(versions, dict) or set(versions) != {"cli", "desktop", "server"}
+                    or any(not re.fullmatch(VERSION, v) for v in versions.values())):
+                raise ValueError
         server = p["server"]
         if (server.get("bind") != "127.0.0.1" or server.get("mode") != "existing"
                 or server.get("auth") not in ("required", "unknown")
-                or set(server) - {"mode", "bind", "port", "auth"}):
+                or set(server) - {"mode", "bind", "port", "auth", "job"}):
             raise ValueError
         ports = [server["port"]]
         inference = p.get("inference", {"enabled": False})
-        if type(inference["enabled"]) is not bool or set(inference) - {"enabled", "model", "port"}:
+        if type(inference["enabled"]) is not bool or set(inference) - {"enabled", "model", "port", "job", "required"}:
             raise ValueError
         if inference["enabled"]:
             ports.append(inference["port"])
             if not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}", inference["model"]):
                 raise ValueError
         jobs = p.get("jobs", [])
-        if (not isinstance(jobs, list) or len(jobs) > 16 or
-                any(not re.fullmatch(r"[a-zA-Z0-9_.-]{1,120}", label) for label in jobs)):
+        if not isinstance(jobs, list) or len(jobs) > 16:
+            raise ValueError
+        if len({job_spec(v)[:2] for v in jobs}) != len(jobs):
+            raise ValueError
+        for service in (server, inference):
+            if "job" in service and (type(service["job"]) is not int or not 0 <= service["job"] < len(jobs)):
+                raise ValueError
+        if type(inference.get("required", True)) is not bool:
             raise ValueError
         edges = p.get("dependencies", [])
         if (not isinstance(edges, list) or len(edges) > 32 or
@@ -192,16 +250,17 @@ class Doctor:
         self.home = Path.home()
         self.prefix = Path(os.getenv("PREFIX", "/data/data/com.termux/files/usr"))
         self.rows = []
-        self.versions = set()
+        self.versions = {}
+        self.expected = {}
         self.invalid = False
 
     def add(self, name, state, reason, required=False, **facts):
         self.rows.append(dict(id=name, state=state, reason=reason, required=required, **facts))
 
-    def version(self, role, value):
+    def version(self, role, value, source="metadata"):
         if isinstance(value, str) and re.fullmatch(VERSION, value):
-            self.versions.add(value)
-            self.add(role+".version", OK, "metadata", version=value)
+            self.versions[role] = value
+            self.add(role+".version", OK, source, version=value)
         else:
             self.add(role+".version", UNKNOWN, "no_version_metadata")
 
@@ -211,10 +270,11 @@ class Doctor:
                  "executable_found" if found else "missing", required)
         return Path(found) if found else None
 
-    def endpoint(self, name, port, auth=False, orphan=False):
+    def endpoint(self, name, port, auth=False, orphan=False, marker=None):
         if self.args.offline:
             self.add(name+".http", SKIP, "offline")
-            self.add(name+".version", UNKNOWN, "offline")
+            if not marker:
+                self.add(name+".version", UNKNOWN, "offline")
         else:
             code, data, why = probe(port)
             if code == 401:
@@ -228,14 +288,23 @@ class Doctor:
             self.add(name+".http", state, why, True, status=code)
             if orphan and code is not None:
                 self.add(name+".port", ERROR, "occupied_without_verified_manager", True)
-            self.version(name, data.get("version") if isinstance(data, dict) else None)
+            reported = data.get("version") if isinstance(data, dict) else None
+            if not marker:
+                self.version(name, reported)
+            elif isinstance(reported, str) and re.fullmatch(VERSION, reported) and marker != reported:
+                self.add(name+".version.conflict", WARN, "metadata_disagrees")
+        if marker:
+            self.version(name, marker, "listener_binary_marker")
+        if name == "server":
+            self.add("server.identity", UNKNOWN, "identity_not_authenticated")
         self.add(name+".login", UNKNOWN, "no_credentials_sent")
 
-    def catalog(self, model=None, port=28081, orphan=False):
+    def catalog(self, model=None, port=28081, orphan=False, required=True):
         if not model or self.args.offline:
             self.add("model.catalog", SKIP, "not_configured" if not model else "offline")
         else:
             code, data, why = probe(port, True)
+            facts = {}
             if orphan and code is not None:
                 self.add("model.port", ERROR, "occupied_without_verified_manager", True)
             if code == 200 and why == "http":
@@ -244,9 +313,13 @@ class Doctor:
                                                         isinstance(m.get("id"), str) for m in items):
                     why = "invalid_catalog"
                 else:
-                    why = "model_present" if any(m["id"] == model for m in items) else "model_missing"
-            self.add("model.catalog", OK if why == "model_present" else ERROR,
-                     "auth_challenge" if code == 401 else why, True, status=code)
+                    selected = next((m for m in items if m["id"] == model), None)
+                    why = "model_present" if selected else "model_missing"
+                    length = selected.get("context_length") if selected else None
+                    if type(length) is int and 0 < length <= 2**31:
+                        facts["context_length"] = length
+            self.add("model.catalog", OK if why == "model_present" else ERROR if required else WARN,
+                     "auth_challenge" if code == 401 else why, required, status=code, **facts)
         self.add("model.inference", UNKNOWN if model else SKIP, "no_generation")
 
     def load(self, path, host=False):
@@ -363,21 +436,102 @@ class Doctor:
         self.endpoint("remote", 14096, orphan=not running)
         self.catalog(p["model"], orphan=not running)
 
-    def listener(self, name, port):
-        raw = run("/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpcn")
+    def jobs(self, plan, mac):
+        jobs = plan.get("jobs", [])
+        if not jobs or not mac:
+            self.add("host.jobs", SKIP, "not_configured" if not jobs else "unsupported_platform")
+            return {}
+        tables, observed = {}, {}
+        for idx, value in enumerate(jobs):
+            domain, label, required, on_demand = job_spec(value)
+            if domain not in tables:
+                tables[domain] = job_table(domain)
+            table = tables[domain]
+            pid = table.get(label)
+            if pid and pid.isdigit() and int(pid) > 0:
+                state, reason = OK, "pid_reported"
+                observed[idx] = pid
+            elif pid:
+                state, reason = (OK, "registered_on_demand") if on_demand else (WARN, "registered_idle")
+                observed[idx] = None
+            else:
+                state, reason = UNKNOWN, "not_listed" if table else "domain_unverified"
+            self.add(f"host.job.{idx}", state, reason, required, domain=domain)
+        for idx, pair in enumerate(plan.get("dependencies", [])):
+            if not all(i in observed for i in pair):
+                state, reason = UNKNOWN, "insufficient_job_evidence"
+            elif all(observed[i] for i in pair):
+                state, reason = OK, "both_pids_observed"
+            else:
+                state, reason = WARN, "check_prerequisite"
+            self.add(f"host.dependency.{idx}", state, reason)
+        return observed
+
+    def listener(self, name, port, mac, service, observed):
+        raw = run("/usr/sbin/lsof", "-nPl", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpcn")
         sockets = [line[1:] for line in raw.splitlines() if line.startswith("n")]
+        pids = {line[1:] for line in raw.splitlines() if re.fullmatch(r"p[1-9][0-9]{0,9}", line)}
+        counts = dict(listeners=len(sockets), owners=len(pids))
         if not sockets:
             self.add(name+".listener", UNKNOWN, "no_visible_listener")
         elif any(addr not in (f"127.0.0.1:{port}", f"[::1]:{port}") for addr in sockets):
-            self.add(name+".listener", ERROR, "non_loopback_listener", True)
+            self.add(name+".listener", ERROR, "non_loopback_listener", True, **counts)
         else:
-            self.add(name+".listener", OK, "loopback_observed")
-        if name == "server":
-            commands = {line[1:] for line in raw.splitlines() if line.startswith("c")}
-            if commands and commands != {"opencode"}:
-                self.add("server.owner", WARN, "unexpected_listener_review_owner")
+            self.add(name+".listener", OK, "loopback_observed", **counts)
+        matched = "job" not in service
+        if "job" in service:
+            expected = observed.get(service["job"])
+            if not expected or not pids or not sockets:
+                self.add(name+".job", UNKNOWN, "insufficient_pid_evidence")
+            elif pids != {expected}:
+                self.add(name+".job", ERROR, "listener_job_mismatch", True)
             else:
-                self.add("server.owner", UNKNOWN, "identity_not_authenticated")
+                matched = True
+                self.add(name+".job", OK, "listener_pid_matches")
+        commands = {line[1:] for line in raw.splitlines() if line.startswith("c")}
+        if len(pids) > 1:
+            self.add(name+".owner", WARN, "multiple_processes")
+        elif name == "server" and commands and commands != {"opencode"}:
+            self.add(name+".owner", WARN, "unexpected_listener_review_owner")
+        elif mac and len(pids) == 1 and sockets:
+            # comm only, never args. Do not select a binary from a profile.
+            fields = run("/bin/ps", "-p", next(iter(pids)), "-o", "uid=,comm=").strip().split(None, 1)
+            if len(fields) == 2 and fields[0].isdigit():
+                same = int(fields[0]) == os.getuid()
+                self.add(name+".owner", UNKNOWN if same else WARN,
+                         "identity_not_authenticated" if same else "different_user", same_user=same)
+                if (matched and same and name == "server" and commands == {"opencode"}
+                        and Path(fields[1]).is_absolute()):
+                    return native_marker(Path(fields[1]))
+                return None
+            self.add(name+".owner", UNKNOWN, "process_unverified")
+        else:
+            self.add(name+".owner", UNKNOWN, "identity_not_authenticated")
+        return None
+
+    def mac_hardware(self):
+        machine = run("/usr/sbin/sysctl", "-n", "hw.model").strip()
+        if re.fullmatch(r"(?:Mac|MacBookPro|MacBookAir|MacBook|Macmini|MacPro|iMac|iMacPro|MacStudio)\d{1,3},\d{1,3}", machine):
+            self.add("host.machine", OK, "model_identifier", model=machine)
+        else:
+            self.add("host.machine", UNKNOWN, "unavailable")
+        gpu = run("/usr/sbin/ioreg", "-r", "-c", "AGXAccelerator", "-d", "1")
+        cores = re.search(r'"gpu-core-count"\s*=\s*([1-9][0-9]{0,3})\s*$', gpu, re.M)
+        if cores:
+            self.add("host.accelerator", OK, "gpu_registry", cores=int(cores[1]))
+        else:
+            self.add("host.accelerator", UNKNOWN, "no_gpu_metadata")
+        source = run("/usr/bin/pmset", "-g", "batt")
+        power = re.search(r"^Now drawing from '(AC|Battery|UPS) Power'", source, re.M)
+        self.add("host.power.source", OK if power else UNKNOWN,
+                 power[1].lower() if power else "unavailable")
+        assertions = run("/usr/bin/pmset", "-g", "assertions")
+        held = re.search(r"^\s*PreventUserIdleSystemSleep\s+([01])\s*$", assertions, re.M)
+        if held:
+            self.add("host.power", OK if held[1] == "1" else WARN,
+                     "idle_assertion_observed" if held[1] == "1" else "idle_assertion_absent")
+        else:
+            self.add("host.power", UNKNOWN, "idle_assertion_unconfirmed")
 
     def host(self):
         uname = os.uname()
@@ -409,10 +563,7 @@ class Doctor:
                 desktop_version = plistlib.loads(plist).get("CFBundleShortVersionString")
             except (ValueError, AttributeError, OSError, plistlib.InvalidFileException, ExpatError):
                 pass
-            assertions = run("/usr/bin/pmset", "-g", "assertions")
-            held = re.search(r"^\s*PreventUserIdleSystemSleep\s+1\s*$", assertions, re.M)
-            self.add("host.power", OK if held else UNKNOWN,
-                     "idle_assertion_observed" if held else "idle_assertion_unconfirmed")
+            self.mac_hardware()
         else:
             try:
                 memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
@@ -427,36 +578,25 @@ class Doctor:
             match = re.search(r"/(?:opencode|opencode-ai)/("+VERSION+r")(?:_\d+)?/", str(Path(cli).resolve()))
             if match:
                 cli_version = match[1]
-        self.version("cli", cli_version)
+        if mac and cli and not cli_version:
+            self.version("cli", native_marker(Path(cli).resolve()), "binary_marker")
+        else:
+            self.version("cli", cli_version)
         self.version("desktop", desktop_version)
         self.add("host.remote_access", UNKNOWN, "no_external_or_sleep_test")
         self.add("host.stores", UNKNOWN, "session_stores_not_opened")
         p = self.load(self.args.profile, True) if self.args.profile else {}
         if p is None:
             return
-        jobs = p.get("jobs", [])
-        if jobs and mac:
-            # Only inspect registration and PID fields; never emit labels.
-            raw = run("/bin/launchctl", "list")
-            known = {row[2]: row[0] for line in raw.splitlines() if len(row := line.split()) == 3}
-            for idx, label in enumerate(jobs):
-                pid = known.get(label)
-                running = bool(pid and pid.isdigit())
-                self.add(f"host.job.{idx}", OK if running else WARN if pid else UNKNOWN,
-                         "pid_reported" if running else "registered_idle" if pid else "not_observed")
-            for idx, (dependent, prerequisite) in enumerate(p.get("dependencies", [])):
-                seen = all(known.get(jobs[i], "").isdigit() for i in (dependent, prerequisite))
-                self.add(f"host.dependency.{idx}", OK if seen else WARN,
-                         "both_pids_observed" if seen else "check_prerequisite")
-        else:
-            self.add("host.jobs", SKIP, "not_configured" if not jobs else "unsupported_platform")
+        self.expected = p.get("versions", {})
+        observed = self.jobs(p, mac)
         server = p.get("server", {"port": 4096})
         inference = p.get("inference", {})
-        self.listener("server", server["port"])
-        self.endpoint("server", server["port"], server.get("auth") == "required")
+        marker = self.listener("server", server["port"], mac, server, observed)
+        self.endpoint("server", server["port"], server.get("auth") == "required", marker=marker)
         if inference.get("enabled"):
-            self.listener("model", inference["port"])
-            self.catalog(inference["model"], inference["port"])
+            self.listener("model", inference["port"], mac, inference, observed)
+            self.catalog(inference["model"], inference["port"], required=inference.get("required", True))
         else:
             self.catalog()
 
@@ -469,7 +609,14 @@ class Doctor:
                 self.android()
         except (OSError, ValueError, RuntimeError):
             self.add("diagnostics", UNKNOWN, "inspection_incomplete", True)
-        if len(self.versions) > 1:
+        if self.expected:
+            if any(self.expected[k] != v for k, v in self.versions.items()):
+                self.add("versions", WARN, "differs_from_plan")
+            elif self.expected == self.versions:
+                self.add("versions", OK, "matches_plan")
+            else:
+                self.add("versions", UNKNOWN, "incomplete_version_evidence")
+        elif len(set(self.versions.values())) > 1:
             self.add("versions", WARN, "role_versions_differ")
         failed = any(r["required"] and r["state"] != OK for r in self.rows)
         return {"schema": 1, "role": "host" if self.args.host else "android",

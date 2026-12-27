@@ -79,16 +79,76 @@ prerequisite. Only simultaneous PID observations are reported; startup order
 and readiness require separate checks. The proposed `projects` and `transport`
 fields have no effect. Never pass an inventory export as an executable plan.
 
-macOS probes use OS metadata, the standard Desktop bundle, Homebrew paths,
-`launchctl list` in the current domain, `pmset` idle assertions and
-`lsof -nP`. Other systems have partial support. Socket visibility depends on
-permissions. A non-loopback listener is an error. Check unexpected process
-names locally, including legitimate wrappers. CLI, Desktop and server versions
-are separate. The server version is only reported for a recognized numeric
-`version` in an anonymous JSON response. A protected server usually leaves
-this unknown. Never infer the running version from the CLI. This tool cannot
-confirm session roots, sleep survival, restart behavior, accelerator readiness
-or external access policy.
+### Optional host plan extensions
+
+The following example declares an independent version per role, two GUI
+jobs and an optional catalog. Use only a reviewed plan on the host. A phone
+profile and a descriptive hardware inventory are different formats.
+
+~~~json
+{
+  "schema": 1,
+  "role": "host",
+  "server": {"mode": "existing", "bind": "127.0.0.1", "port": 4096, "auth": "required", "job": 0},
+  "inference": {"enabled": true, "model": "example-model", "port": 8080, "required": false, "job": 1},
+  "versions": {"cli": "1.1.0", "desktop": "1.2.0", "server": "1.3.0"},
+  "jobs": [
+    {"domain": "gui", "label": "org.example.workspace", "required": true},
+    {"domain": "gui", "label": "org.example.worker"},
+    {"domain": "system", "label": "org.example.socket", "on_demand": true}
+  ]
+}
+~~~
+
+- String entries still use the current launchctl list. Objects support
+  current, gui (current UID) and system. The explicit domains use only the
+  services table of launchctl print. Resource limits, permissions or format
+  changes can leave evidence unverified. A missing label in a visible table
+  differs from an unavailable table. Neither proves absence on the machine.
+- Jobs are advisory by default. A required job must report a PID, or be
+  registered with on_demand explicitly true. That flag describes intended
+  behavior. It never proves activation. Dependency checks remain advisory
+  observations of simultaneous PIDs. A registration alone cannot satisfy them.
+- Use job indices only for a service that directly owns its socket. A
+  supervisor whose child owns the socket is a different topology. Omit job
+  for a manually started process or worker child. A visible PID mismatch
+  fails the check. Missing PID evidence stays unverified. No PID is printed.
+- The IPv4 and IPv6 loopback listener count and distinct process count
+  come from numeric lsof fields on the selected TCP port. Wildcard or
+  non-loopback bindings fail even for optional inference. Duplicate processes
+  require review. IPv6 visibility does not change the IPv4 HTTP probe.
+  ps requests UID and executable name only for a single visible process.
+  Same-user and job matches cannot authenticate the application.
+- Enabled inference requires catalog discovery by default. Set required to
+  false for an advisory catalog failure. The doctor may include a numeric
+  context_length from the matching entry. A catalog, GPU count or process
+  does not measure accelerator use, free memory headroom or generation.
+
+### Version and hardware evidence
+
+The host never runs the discovered CLI or server. It checks versioned
+paths and the standard Desktop bundle. On macOS it can also recognize a
+unique OpenCode CLI user-agent marker in the final MiB of a regular executable
+64-bit little-endian Mach-O file with a recognized basename. This is a build
+hint, not a signature check. Universal binaries, wrappers, renamed or upgraded
+files and absent markers may prevent or invalidate attribution. The CLI
+and listener are evaluated independently. A listener marker requires one
+same-user OpenCode process, plus a matching PID if a direct job was declared.
+The observed path can change between checks. An anonymous numeric version
+is another source. A conflict with a marker produces a warning. A 401 alone
+provides no version. Offline mode can still report static evidence.
+
+Without versions, distinct observed versions yield an advisory warning.
+With versions, specify all three numeric role versions. Missing evidence stays
+UNVERIFIED. Different values from the reviewed plan produce a warning.
+Expectations never fill gaps in observations or trigger updates.
+
+On macOS, hardware evidence includes a recognized machine identifier, CPU
+count, memory, free space on the home volume, an optional Apple GPU core
+count from the local registry and current power source and idle assertion.
+Unsupported or hidden hardware stays unverified. Assertions can change
+immediately. The doctor does not identify their owner or promise remote
+access after sleep or restart. Other platforms have partial coverage.
 
 ## Evidence and output
 
@@ -128,3 +188,21 @@ For a checkout-only trial, return to the previous checkout; no device rollback
 is needed. No profile migration is required. Upgrading an installed script
 needs separate review: retain a private copy and restore only if the installed
 bytes still match the approved upgrade. The installer refuses differing files.
+
+### Host validation checklist
+
+Run all four combinations of text or JSON with and without --offline.
+Repeat with a reviewed private host plan. Compare stable IDs and reasons,
+allowing for transient readings. Check socket ownership with a local operator.
+Test nonstandard binaries, idle services, masked process data and error
+responses using fixtures. Never provoke real service failures. For a synthetic
+phone stage on a machine providing only python3, expect tool.python to fail
+until a temporary test-only PATH provides python. Never add a global alias.
+A remote stage without keys and manager state should fail required checks.
+
+The Mac validation run covered 33 passing tests, both isolated stage modes
+and real host output in both formats with and without a plan. The new
+standalone script still needs a fresh on-device regression pass. To roll back
+a checkout trial return to the previous reviewed revision and omit new profile
+fields. Older validators reject those additions. Keep the profile outside
+the public checkout and owner-readable only.

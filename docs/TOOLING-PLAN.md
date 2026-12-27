@@ -82,3 +82,11 @@ The example pin is deliberately unusable for a live login. The proposed fixtures
 - The widget selects --macbridge when the profile exists. Test that remote failure keeps the phone-only workflow available and that the configured Android launch activity is installed. Preserve existing shortcuts on conflict.
 - The current pin check requires an independently verified ED25519 entry in known_hosts. A profile string alone is insufficient. Report a missing enrollment and a changed key separately without enrolling either.
 - The bridge CLI creates a state directory before command dispatch. A future strictly read-only doctor should avoid that side effect and parse safe structured output rather than translated messages.
+
+## Host validation follow-up
+
+The doctor now compares role versions, job domains and direct listener PIDs.
+Keep these as observations for future drift reports. Do not select a startup
+command from the default CLI or infer activation from a registered socket.
+Next tests should cover other host platforms, worker-child topologies and
+release metadata changes. See [current behavior](DIAGNOSTICS.md).

@@ -77,3 +77,7 @@ until `macbridge stop` completes. The **Remote** menu offers local-only launch.
   `~/.shortcuts/Remote`, `$PREFIX/bin/macbridge`, `~/.config/rem-dev/profile.json`.
   Archive `~/.local/state/rem-dev` privately if needed. Restore any manually
   migrated originals. Keep unrelated keys and OpenCode data intact.
+
+For an existing host follow [the doctor guide](DIAGNOSTICS.md) before
+starting anything. Omit job bindings for indirect supervisors. Use the
+Android role only on the phone or in an isolated fixture.
