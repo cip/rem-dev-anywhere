@@ -1,0 +1,9 @@
+{
+  "host": "dev.example.org",
+  "user": "developer",
+  "key": "remote_ed25519",
+  "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "cloudflare": false,
+  "model": "example-model",
+  "model_port": 8080
+}

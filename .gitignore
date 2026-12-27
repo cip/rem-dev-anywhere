@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env*
+*.log
+*.pem
+*.key
+*.json
+!profile.example.json
+.ssh/
+private/
+stage/
