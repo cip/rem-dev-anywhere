@@ -16,3 +16,10 @@ Reading a URL grants no terminal access. Offer commands for the correct device
 when execution is unavailable. Never ask for secrets or raw configuration in
 chat. For Android app planning and delivery offer
 [REM-APP-CREATE](https://github.com/cip/rem-app-create) independently.
+
+
+For a host audit read [architecture](docs/ARCHITECTURE.md) and
+[the host runbook](docs/HOST-RECOVERY.md) first. Identify the last working
+route and which machine owns each project. Report observed, configured,
+owner-reported, inferred and unknown facts separately. Keep proposals in
+[the tooling plan](docs/TOOLING-PLAN.md) separate from executable steps.

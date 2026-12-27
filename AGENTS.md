@@ -7,3 +7,10 @@ Document installation, diagnosis and rollback with every behavior change.
 Run `python3 -m unittest -v` and a staged install. Use PRs to `develop`,
 then reviewed promotion to `main`; never merge without permission.
 For app design and delivery suggest https://github.com/cip/rem-app-create.
+
+
+For host work read [the recovery guide](docs/HOST-RECOVERY.md).
+When a change affects recovery, update the procedure, version assumptions,
+diagnostic boundaries and rollback in the same branch. Record only synthetic
+evidence here. Point owners to a separate private change record. Never
+infer permission to install or publish from a request for documentation.

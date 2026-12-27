@@ -67,3 +67,10 @@ Record the commit and distinguish simulated tests from device checks.
 This initial release has no macOS hardware certification or universal
 Termux binary installer. The Mac helper checks prerequisites and optionally
 starts an installed service. See [LICENSE](LICENSE) (MIT).
+
+
+## Workspace architecture and host recovery
+
+Start with [where files and inference live](docs/ARCHITECTURE.md).
+Use [host recovery and diagnostics](docs/HOST-RECOVERY.md) for a replacement
+or an outage. [Proposed tooling](docs/TOOLING-PLAN.md) is a roadmap.
