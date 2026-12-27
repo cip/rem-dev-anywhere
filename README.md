@@ -50,6 +50,13 @@ pairing are separate steps. No boot action, package upgrade or wake lock is
 enabled. Differences from an existing installation block the entire preflight;
 compare a staged copy and preserve the original before migrating.
 
+## Diagnose an existing workspace
+
+From a reviewed checkout, use `python3 -B dev-doctor --android` on the phone
+or `python3 -B dev-doctor --host` on the host. Add `--offline` to skip HTTP
+and `--json` for schema 1. Installed `dev-doctor` still defaults to Android. A host plan can compare separate CLI, desktop and listener versions without executing them.
+See [diagnostics, evidence limits and exit codes](docs/DIAGNOSTICS.md).
+
 ## Part of the REM ecosystem
 
 **REM-DEV-ANYWHERE** prepares the workspace. **[REM-APP-CREATE](https://github.com/cip/rem-app-create)**
@@ -62,8 +69,15 @@ Installing workspace scripts leaves project files and agent skills alone.
 
 Use `main` for the published baseline and [develop](https://github.com/cip/rem-dev-anywhere/tree/develop)
 for experiments. Submit short-lived branches to `develop`; promote reviewed
-changes via PR to `main`. Run `python3 -m unittest -v` on Linux or Termux.
+changes via PR to `main`. Run `python3 -m unittest -v` on Linux, macOS or Termux.
 Record the commit and distinguish simulated tests from device checks.
 This initial release has no macOS hardware certification or universal
 Termux binary installer. The Mac helper checks prerequisites and optionally
 starts an installed service. See [LICENSE](LICENSE) (MIT).
+
+
+## Workspace architecture and host recovery
+
+Start with [where files and inference live](docs/ARCHITECTURE.md).
+Use [host recovery and diagnostics](docs/HOST-RECOVERY.md) for a replacement
+or an outage. [Proposed tooling](docs/TOOLING-PLAN.md) is a roadmap.
