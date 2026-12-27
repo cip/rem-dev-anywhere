@@ -1,37 +1,504 @@
 #!/data/data/com.termux/files/usr/bin/python
-"""Read-only local diagnostics. No credentials or raw process output."""
-from pathlib import Path
-import os
-import shutil
-import subprocess
+"""Passive workspace diagnostics. This file must also run standalone after staging."""
+import argparse
+import base64
+import hashlib
 import http.client
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+from xml.parsers.expat import ExpatError
 
-home = Path.home()
-ok = True
+OK, WARN, ERROR, SKIP, UNKNOWN = "OK", "WARNING", "ERROR", "SKIPPED", "UNVERIFIED"
+LIMIT = 1024 * 1024
+VERSION = r"[0-9]{1,5}(?:\.[0-9]{1,6}){1,3}"
 
 
-def report(label, result):
-    global ok
-    ok &= bool(result)
-    print("OK" if result else "CHECK", label)
+def small(path, limit=65536):
+    """Only inspect bounded regular files. Never follow a final symlink."""
+    meta = path.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_size > limit:
+        raise ValueError
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError
+    return data
 
 
-for tool in ("python", "opencode", "curl", "bash"):
-    report(tool, shutil.which(tool))
-for path in ("start-dev.sh", ".shortcuts/OpenCode"):
-    report(path, os.access(home/path, os.X_OK))
-try:
-    conn = http.client.HTTPConnection("127.0.0.1", 4096, timeout=3)
-    conn.request("GET", "/api/info")
-    report("Local OpenCode HTTP", conn.getresponse().status in (200, 401))
-except (OSError, http.client.HTTPException):
-    report("Local OpenCode HTTP", False)
-finally:
-    conn.close()
-if (home/".config/rem-dev/profile.json").exists():
-    report("Remote widget", os.access(home/".shortcuts/Remote", os.X_OK))
-    for tool in ("ssh", "ssh-keygen", "macbridge"):
-        report(tool, shutil.which(tool))
-    if shutil.which("macbridge"):
-        report("Remote tunnel and endpoints", subprocess.call(["macbridge", "status"]) == 0)
-raise SystemExit(0 if ok else 1)
+def unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError
+    return dict(pairs)
+
+
+def document(path):
+    data = json.loads(small(path), object_pairs_hook=unique)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def run(*args):
+    """Fixed OS probes only. Never invoke a launcher, shell or arbitrary PATH tool."""
+    try:
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=3, env={"LC_ALL": "C",
+                              "PATH": "/system/bin:/usr/bin:/bin:/usr/sbin:/sbin"})
+        if not proc.returncode and len(proc.stdout) <= LIMIT:
+            return proc.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def probe(port, catalog=False):
+    """Return only protocol status, parsed JSON and a fixed outcome code."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    timer = None
+    status = None
+    try:
+        conn.connect()
+        sock = conn.sock
+
+        def expire():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(3, expire)
+        timer.start()
+        conn.request("GET", "/v1/models" if catalog else "/api/info")
+        with conn.getresponse() as response:
+            status = response.status
+            if status != 200:
+                return status, None, "redirect" if 300 <= status < 400 else "http"
+            if response.length is not None and response.length > LIMIT:
+                return status, None, "oversized"
+            raw = response.read(LIMIT + 1)
+            if len(raw) > LIMIT:
+                return status, None, "oversized"
+            if response.length:
+                return status, None, "truncated"
+            return status, json.loads(raw), "http"
+    except (TimeoutError, socket.timeout):
+        return status, None, "timeout"
+    except ConnectionRefusedError:
+        return status, None, "refused"
+    except (ValueError, RecursionError, http.client.HTTPException):
+        return status, None, "invalid_response"
+    except OSError:
+        return status, None, "unavailable"
+    finally:
+        if timer:
+            timer.cancel()
+        conn.close()
+
+
+def profile(path, host):
+    p = document(path)
+    if host:
+        if (set(p) - {"schema", "role", "server", "inference", "jobs", "dependencies", "transport", "projects"}
+                or type(p.get("schema")) is not int or p["schema"] != 1 or p.get("role") != "host"):
+            raise ValueError
+        server = p["server"]
+        if (server.get("bind") != "127.0.0.1" or server.get("mode") != "existing"
+                or server.get("auth") not in ("required", "unknown")
+                or set(server) - {"mode", "bind", "port", "auth"}):
+            raise ValueError
+        ports = [server["port"]]
+        inference = p.get("inference", {"enabled": False})
+        if type(inference["enabled"]) is not bool or set(inference) - {"enabled", "model", "port"}:
+            raise ValueError
+        if inference["enabled"]:
+            ports.append(inference["port"])
+            if not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,160}", inference["model"]):
+                raise ValueError
+        jobs = p.get("jobs", [])
+        if (not isinstance(jobs, list) or len(jobs) > 16 or
+                any(not re.fullmatch(r"[a-zA-Z0-9_.-]{1,120}", label) for label in jobs)):
+            raise ValueError
+        edges = p.get("dependencies", [])
+        if (not isinstance(edges, list) or len(edges) > 32 or
+                any(not isinstance(edge, list) or len(edge) != 2 or edge[0] == edge[1] or
+                    any(type(i) is not int or not 0 <= i < len(jobs) for i in edge) for edge in edges)):
+            raise ValueError
+    else:
+        fields = {"host": r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", "user": r"[a-zA-Z_][a-zA-Z0-9_-]*",
+                  "key": r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", "fingerprint": r"SHA256:[a-zA-Z0-9+/]{43}",
+                  "model": r"[a-zA-Z0-9_.:/-]{1,160}"}
+        if set(p) != {*fields, "cloudflare", "model_port"} or type(p["cloudflare"]) is not bool:
+            raise ValueError
+        if p["model"] is None:
+            del fields["model"]
+        if any(not re.fullmatch(pattern, p[key]) for key, pattern in fields.items()):
+            raise ValueError
+        ports = [p["model_port"]]
+    if any(type(n) is not int or not 1 <= n <= 65535 for n in ports) or len(set(ports)) != len(ports):
+        raise ValueError
+    return p
+
+
+def process(pid, start):
+    if type(pid) is not int or pid < 1 or not start:
+        return False
+    try:
+        fields = small(Path(f"/proc/{pid}/stat")).rsplit(b")", 1)[1].split()
+        return fields[0] != b"Z" and fields[19].decode() == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def enrollment(home, p):
+    known = home/".ssh/known_hosts"
+    if known.is_symlink() or not known.is_file():
+        return "missing_enrollment"
+    if known.stat().st_mode & 0o022:
+        return "unsafe_host_file"
+    keygen = Path("/data/data/com.termux/files/usr/bin/ssh-keygen")
+    if not keygen.is_file() or not os.access(keygen, os.X_OK):
+        return "unavailable"
+    lines = run(str(keygen), "-F", p["host"], "-f", str(known)).splitlines()
+    result = "missing_enrollment"
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[1] != "ssh-ed25519":
+            continue
+        result = "pin_mismatch"
+        try:
+            blob = base64.b64decode(parts[2], validate=True)
+        except ValueError:
+            continue
+        if len(blob) != 51 or not blob.startswith(b"\0\0\0\x0bssh-ed25519\0\0\0 "):
+            continue
+        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+        if "SHA256:" + digest == p["fingerprint"]:
+            return "pin_matches"
+    return result
+
+
+class Doctor:
+    def __init__(self, args):
+        self.args = args
+        self.home = Path.home()
+        self.prefix = Path(os.getenv("PREFIX", "/data/data/com.termux/files/usr"))
+        self.rows = []
+        self.versions = set()
+        self.invalid = False
+
+    def add(self, name, state, reason, required=False, **facts):
+        self.rows.append(dict(id=name, state=state, reason=reason, required=required, **facts))
+
+    def version(self, role, value):
+        if isinstance(value, str) and re.fullmatch(VERSION, value):
+            self.versions.add(value)
+            self.add(role+".version", OK, "metadata", version=value)
+        else:
+            self.add(role+".version", UNKNOWN, "no_version_metadata")
+
+    def tool(self, name, required=True):
+        found = shutil.which(name)
+        self.add("tool."+name, OK if found else ERROR if required else SKIP,
+                 "executable_found" if found else "missing", required)
+        return Path(found) if found else None
+
+    def endpoint(self, name, port, auth=False, orphan=False):
+        if self.args.offline:
+            self.add(name+".http", SKIP, "offline")
+            self.add(name+".version", UNKNOWN, "offline")
+        else:
+            code, data, why = probe(port)
+            if code == 401:
+                state, why = OK, "auth_challenge"
+            elif code == 200 and why == "http" and isinstance(data, dict):
+                state, why = (ERROR, "expected_challenge") if auth else (OK, "anonymous_response")
+            else:
+                state = ERROR
+                if code == 200 and why == "http":
+                    why = "invalid_response"
+            self.add(name+".http", state, why, True, status=code)
+            if orphan and code is not None:
+                self.add(name+".port", ERROR, "occupied_without_verified_manager", True)
+            self.version(name, data.get("version") if isinstance(data, dict) else None)
+        self.add(name+".login", UNKNOWN, "no_credentials_sent")
+
+    def catalog(self, model=None, port=28081, orphan=False):
+        if not model or self.args.offline:
+            self.add("model.catalog", SKIP, "not_configured" if not model else "offline")
+        else:
+            code, data, why = probe(port, True)
+            if orphan and code is not None:
+                self.add("model.port", ERROR, "occupied_without_verified_manager", True)
+            if code == 200 and why == "http":
+                items = data.get("data") if isinstance(data, dict) else None
+                if not isinstance(items, list) or not all(isinstance(m, dict) and
+                                                        isinstance(m.get("id"), str) for m in items):
+                    why = "invalid_catalog"
+                else:
+                    why = "model_present" if any(m["id"] == model for m in items) else "model_missing"
+            self.add("model.catalog", OK if why == "model_present" else ERROR,
+                     "auth_challenge" if code == 401 else why, True, status=code)
+        self.add("model.inference", UNKNOWN if model else SKIP, "no_generation")
+
+    def load(self, path, host=False):
+        try:
+            p = profile(path, host)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, RecursionError):
+            self.invalid = True
+            self.add("profile", ERROR, "invalid_or_unreadable", True)
+            return None
+        self.add("profile", OK, "valid", True)
+        if path.stat().st_mode & 0o077:
+            self.add("profile.permissions", WARN, "group_or_other_access")
+        return p
+
+    def script(self, label, path, source, required=True):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            self.add(label, ERROR if required else WARN, "missing_or_not_executable", required)
+            return
+        self.add(label, OK, "executable", required)
+        if path.stat().st_mode & 0o022:
+            self.add(label+".permissions", ERROR, "writable_by_others", True)
+        elif path.stat().st_mode & 0o077 or path.is_symlink():
+            self.add(label+".permissions", WARN, "permissions_or_symlink_differ")
+        reference = Path(__file__).resolve().parent/source
+        if not (reference.parent/"setup-android.py").is_file() or not reference.is_file() or path.is_symlink():
+            self.add(label+".drift", UNKNOWN, "no_comparable_reference")
+        else:
+            same = small(path, LIMIT) == small(reference, LIMIT)
+            self.add(label+".drift", OK if same else WARN, "matches_checkout" if same else "differs")
+
+    def managed(self, directory):
+        try:
+            data = document(directory/"state.json")
+            valid = (process(data.get("pid"), data.get("pidStart")) and
+                     process(data.get("ssh"), data.get("sshStart")))
+        except (ValueError, OSError, RecursionError):
+            valid = False
+        self.add("bridge.process", OK if valid else UNKNOWN,
+                 "pid_and_start_match" if valid else "no_matching_processes", True)
+        return valid
+
+    def packages(self):
+        try:
+            db = small(self.prefix/"var/lib/dpkg/status", 8 * LIMIT)
+        except (OSError, ValueError):
+            self.add("android.packages", UNKNOWN, "no_package_metadata")
+            return
+        for entry in db.split(b"\n\n"):
+            pkg = re.match(rb"Package: (openssh|opencode|curl|bash|cloudflared|termux-tools)\n", entry)
+            version = re.search(rb"^Version: ([0-9][0-9.p+~-]{0,32})$", entry, re.M)
+            if pkg and version and b"Status: install ok installed" in entry:
+                self.add("package."+pkg[1].decode(), OK, "package_metadata", version=version[1].decode())
+
+    def android(self):
+        termux = (self.prefix == Path("/data/data/com.termux/files/usr") and
+                  self.home == self.prefix.parent/"home")
+        self.add("android.termux", OK if termux else WARN, "standard_layout" if termux else "custom_layout")
+        self.packages()
+        for name in ("python", "curl", "bash"):
+            self.tool(name)
+        cli = self.tool("opencode")
+        version = None
+        if termux and cli == self.prefix/"bin/opencode":
+            try:
+                # Read only a standard launcher; never run it for discovery.
+                match = re.search(rb"opencode/latest/([0-9.]+)/cli", small(cli, 8192))
+                if match:
+                    version = match[1].decode()
+            except (ValueError, OSError):
+                pass
+        self.version("cli", version)
+        visible = run("/system/bin/cmd", "package", "path", "ai.opencode.mobilecode")
+        self.add("android.app", OK if visible.startswith("package:") else UNKNOWN,
+                 "package_visible" if visible.startswith("package:") else "package_visibility_unknown")
+        self.script("launcher", self.home/"start-dev.sh", "start-dev.sh")
+        self.script("widget", self.home/".shortcuts/OpenCode", "OpenCode")
+        config = self.home/".config/opencode"
+        if (config/"opencode.jsonc").exists() and (config/"opencode.json").exists():
+            self.add("config.layers", WARN, "review_json_and_jsonc_precedence")
+        if any(os.getenv(k) for k in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME")):
+            self.add("config.roots", WARN, "custom_config_root")
+        self.endpoint("local", 4096)
+        default = self.home/".config/rem-dev/profile.json"
+        path = self.args.profile or default
+        if not self.args.profile and not path.exists() and not path.is_symlink():
+            self.add("profile", SKIP, "no_reference_profile")
+            if shutil.which("macbridge"):
+                self.add("bridge.install", WARN, "unmanaged_or_custom_install")
+            self.add("remote.http", SKIP, "not_configured")
+            self.catalog()
+            return
+        p = self.load(path)
+        if not p:
+            return
+        if path != default:
+            self.add("profile.source", WARN, "external_profile_not_proof_of_live_settings")
+        self.script("remote.widget", self.home/".shortcuts/Remote", "menu.sh", path == default)
+        self.tool("ssh")
+        self.tool("ssh-keygen")
+        bridge = self.tool("macbridge")
+        if bridge:
+            self.script("bridge.install", bridge, "bridge.py")
+        if p["cloudflare"]:
+            self.tool("cloudflared")
+        else:
+            self.add("tool.cloudflared", SKIP, "direct_ssh")
+        key = self.home/".ssh"/p["key"]
+        private = key.is_file() and not key.is_symlink() and not key.stat().st_mode & 0o077
+        self.add("ssh.identity", OK if private else ERROR,
+                 "private_mode_only" if private else "missing_or_unsafe_permissions", True)
+        pin = enrollment(self.home, p)
+        self.add("ssh.pin", OK if pin == "pin_matches" else ERROR, pin, True)
+        running = self.managed(self.args.state_dir or self.home/".local/state/rem-dev")
+        self.endpoint("remote", 14096, orphan=not running)
+        self.catalog(p["model"], orphan=not running)
+
+    def listener(self, name, port):
+        raw = run("/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpcn")
+        sockets = [line[1:] for line in raw.splitlines() if line.startswith("n")]
+        if not sockets:
+            self.add(name+".listener", UNKNOWN, "no_visible_listener")
+        elif any(addr not in (f"127.0.0.1:{port}", f"[::1]:{port}") for addr in sockets):
+            self.add(name+".listener", ERROR, "non_loopback_listener", True)
+        else:
+            self.add(name+".listener", OK, "loopback_observed")
+        if name == "server":
+            commands = {line[1:] for line in raw.splitlines() if line.startswith("c")}
+            if commands and commands != {"opencode"}:
+                self.add("server.owner", WARN, "unexpected_listener_review_owner")
+            else:
+                self.add("server.owner", UNKNOWN, "identity_not_authenticated")
+
+    def host(self):
+        uname = os.uname()
+        mac = uname.sysname == "Darwin"
+        arch = uname.machine if uname.machine in ("arm64", "aarch64", "x86_64", "amd64") else "other"
+        os_name = "macOS" if mac else "Linux" if uname.sysname == "Linux" else "other"
+        self.add("host.hardware", OK, "system", os=os_name, arch=arch, cpus=os.cpu_count(),
+                 free_bytes=shutil.disk_usage(self.home).free)
+        for tool in ("opencode", "ssh", "cloudflared", "git", "curl"):
+            found = self.tool(tool, False)
+            if found:
+                # Homebrew links identify the installed package without executing it.
+                cellar = re.search(r"/Cellar/[A-Za-z0-9@_.-]+/("+VERSION+r")(?:_\d+)?/",
+                                   str(found.resolve()))
+                if cellar:
+                    self.add("package."+tool, OK, "cellar_metadata", version=cellar[1])
+        cli_version = desktop_version = None
+        if mac:
+            release = run("/usr/bin/sw_vers", "-productVersion").strip()
+            if re.fullmatch(VERSION, release):
+                self.add("host.os", OK, "release", version=release)
+            memory = run("/usr/sbin/sysctl", "-n", "hw.memsize").strip()
+            if re.fullmatch(r"[0-9]{1,18}", memory):
+                self.add("host.memory", OK, "physical", bytes=int(memory))
+            else:
+                self.add("host.memory", UNKNOWN, "unavailable")
+            try:
+                plist = small(Path("/Applications/OpenCode.app/Contents/Info.plist"), LIMIT)
+                desktop_version = plistlib.loads(plist).get("CFBundleShortVersionString")
+            except (ValueError, AttributeError, OSError, plistlib.InvalidFileException, ExpatError):
+                pass
+            assertions = run("/usr/bin/pmset", "-g", "assertions")
+            held = re.search(r"^\s*PreventUserIdleSystemSleep\s+1\s*$", assertions, re.M)
+            self.add("host.power", OK if held else UNKNOWN,
+                     "idle_assertion_observed" if held else "idle_assertion_unconfirmed")
+        else:
+            try:
+                memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+                if memory <= 0:
+                    raise ValueError
+                self.add("host.memory", OK, "physical", bytes=memory)
+            except (OSError, ValueError):
+                self.add("host.memory", UNKNOWN, "unavailable")
+            self.add("host.power", SKIP, "unsupported_platform")
+        cli = shutil.which("opencode")
+        if cli:
+            match = re.search(r"/(?:opencode|opencode-ai)/("+VERSION+r")(?:_\d+)?/", str(Path(cli).resolve()))
+            if match:
+                cli_version = match[1]
+        self.version("cli", cli_version)
+        self.version("desktop", desktop_version)
+        self.add("host.remote_access", UNKNOWN, "no_external_or_sleep_test")
+        self.add("host.stores", UNKNOWN, "session_stores_not_opened")
+        p = self.load(self.args.profile, True) if self.args.profile else {}
+        if p is None:
+            return
+        jobs = p.get("jobs", [])
+        if jobs and mac:
+            # Only inspect registration and PID fields; never emit labels.
+            raw = run("/bin/launchctl", "list")
+            known = {row[2]: row[0] for line in raw.splitlines() if len(row := line.split()) == 3}
+            for idx, label in enumerate(jobs):
+                pid = known.get(label)
+                running = bool(pid and pid.isdigit())
+                self.add(f"host.job.{idx}", OK if running else WARN if pid else UNKNOWN,
+                         "pid_reported" if running else "registered_idle" if pid else "not_observed")
+            for idx, (dependent, prerequisite) in enumerate(p.get("dependencies", [])):
+                seen = all(known.get(jobs[i], "").isdigit() for i in (dependent, prerequisite))
+                self.add(f"host.dependency.{idx}", OK if seen else WARN,
+                         "both_pids_observed" if seen else "check_prerequisite")
+        else:
+            self.add("host.jobs", SKIP, "not_configured" if not jobs else "unsupported_platform")
+        server = p.get("server", {"port": 4096})
+        inference = p.get("inference", {})
+        self.listener("server", server["port"])
+        self.endpoint("server", server["port"], server.get("auth") == "required")
+        if inference.get("enabled"):
+            self.listener("model", inference["port"])
+            self.catalog(inference["model"], inference["port"])
+        else:
+            self.catalog()
+
+    def check(self):
+        self.add("runtime.python", OK, "interpreter", version=".".join(map(str, sys.version_info[:3])))
+        try:
+            if self.args.host:
+                self.host()
+            else:
+                self.android()
+        except (OSError, ValueError, RuntimeError):
+            self.add("diagnostics", UNKNOWN, "inspection_incomplete", True)
+        if len(self.versions) > 1:
+            self.add("versions", WARN, "role_versions_differ")
+        failed = any(r["required"] and r["state"] != OK for r in self.rows)
+        return {"schema": 1, "role": "host" if self.args.host else "android",
+                "offline": self.args.offline, "checks": self.rows,
+                "exit": 2 if self.invalid else int(failed)}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    role = parser.add_mutually_exclusive_group()
+    role.add_argument("--android", action="store_true", help="phone checks (default)")
+    role.add_argument("--host", action="store_true", help="check this host locally")
+    parser.add_argument("--offline", action="store_true", help="skip all HTTP requests")
+    parser.add_argument("--json", action="store_true", help="emit schema 1")
+    parser.add_argument("--profile", type=Path, help="reviewed profile for the selected role")
+    parser.add_argument("--state-dir", type=Path, help="existing custom Android supervisor state")
+    args = parser.parse_args(argv)
+    if args.state_dir and (args.host or not args.profile):
+        parser.error("--state-dir needs an Android --profile")
+    result = Doctor(args).check()
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        for row in result["checks"]:
+            facts = " ".join(f"{key}={value}" for key, value in row.items()
+                             if key not in {"id", "state", "reason", "required"} and value is not None)
+            print(row["state"], row["id"], row["reason"], facts)
+    return result["exit"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
