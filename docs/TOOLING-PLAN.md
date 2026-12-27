@@ -1,5 +1,11 @@
 # Proposed implementation sequence
 
+**Implementation update:** [Diagnostic semantics](DIAGNOSTICS.md) describes the
+current doctor, including offline mode, schema 1 (uppercase states), local
+host profiles and bounded probes. References below to the original doctor
+and proposed output describe the design baseline. The installer, launcher
+and bridge remain separate work items.
+
 All future options below are design proposals. Keep the existing phone CLI and profile backward compatible. Use plain files and the existing Python standard library. The Mac script can retain a small shell bootstrap. Do not introduce a mandatory daemon, database or vendor API.
 
 ## P0 · distinguish discovery, reachability and access
