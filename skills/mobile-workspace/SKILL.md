@@ -4,6 +4,12 @@ description: Set up, diagnose or restore a Termux OpenCode workspace with option
 ---
 # Mobile workspace
 
+Run the reviewed `dev-doctor` on each device locally. Start with `--offline`
+and the correct role. Explain required failures, optional warnings and unknowns
+separately. Verify the reviewed profile and operator consent before probing
+loopback endpoints. See [diagnostic semantics](../../docs/DIAGNOSTICS.md).
+Never treat an HTTP status, PID or catalog as proof of end-to-end access.
+
 1. Identify the target device, selected branch and commit, installed tools,
    existing shortcuts and working endpoints. Inspect names and versions only.
 2. Choose local, remote or remote with inference. Map project and model

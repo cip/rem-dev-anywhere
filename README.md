@@ -50,6 +50,13 @@ pairing are separate steps. No boot action, package upgrade or wake lock is
 enabled. Differences from an existing installation block the entire preflight;
 compare a staged copy and preserve the original before migrating.
 
+## Diagnose an existing workspace
+
+From a reviewed checkout, use `python3 -B dev-doctor --android` on the phone
+or `python3 -B dev-doctor --host` on the host. Add `--offline` to skip HTTP
+and `--json` for schema 1. Installed `dev-doctor` still defaults to Android.
+See [diagnostics, evidence limits and exit codes](docs/DIAGNOSTICS.md).
+
 ## Part of the REM ecosystem
 
 **REM-DEV-ANYWHERE** prepares the workspace. **[REM-APP-CREATE](https://github.com/cip/rem-app-create)**

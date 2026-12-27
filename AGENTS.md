@@ -1,5 +1,11 @@
 # Workspace maintenance
 
+For each installation, dependency, configuration, version, startup or architecture
+change, assess recovery impact. Update prerequisites, diagnostics, test evidence,
+known gaps and safe rollback. Ask the owner to record private deltas separately.
+Require explicit approval before publishing, changing a live device or advancing
+a recovery pin. Keep working access intact. See [diagnostics](docs/DIAGNOSTICS.md).
+
 Read `CHATGPT_START_HERE.md` and `skills/mobile-workspace/SKILL.md`. Keep
 device profiles and recovery data outside this public tree. Never upload
 home directories, raw logs, keys or tokens. Keep fixtures synthetic.
